@@ -6,6 +6,17 @@ import '../models/recipe.dart';
 import '../services/recipe_api.dart';
 import '../services/search_log.dart';
 
+typedef _RecipeSelection = ({String query, String? tag, RecipeSort sort});
+
+extension on RecipeSort {
+  String get label => switch (this) {
+    RecipeSort.defaultOrder => 'Predvolené',
+    RecipeSort.rating => 'Hodnotenie ↓',
+    RecipeSort.prepTime => 'Čas prípravy ↑',
+    RecipeSort.name => 'Názov A–Z',
+  };
+}
+
 class RecipeListPage extends StatefulWidget {
   const RecipeListPage({super.key, required this.api});
 
@@ -18,18 +29,22 @@ class RecipeListPage extends StatefulWidget {
 class _RecipeListPageState extends State<RecipeListPage> {
   final _searchController = TextEditingController();
   Timer? _debounce;
-  String _query = ''; // trimmed text that is being searched
   int _requestCounter = 0; // id of the newest request
+  String? _tag;
+  RecipeSort _sort = RecipeSort.defaultOrder;
 
-  List<Recipe>? _recipes;
-  String _resultsQuery = ''; // query that _recipes belong to
+  ({List<Recipe> recipes, _RecipeSelection selection})? _results;
   bool _loading = true;
   String? _error;
+
+  List<String>? _tags;
+  bool _tagsLoading = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadTags();
   }
 
   @override
@@ -39,32 +54,75 @@ class _RecipeListPageState extends State<RecipeListPage> {
     super.dispose();
   }
 
-  void _onSearchChanged(String text) {
+  void _onSearchChanged(String _) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 300), () {
-      _query = text.trim();
-      _load();
+    // An in-flight response can arrive before the debounce timer fires.
+    final id = ++_requestCounter;
+    setState(() {
+      _tag = null;
+      _loading = true;
+      _error = null;
     });
+    _debounce = Timer(
+      const Duration(milliseconds: 300),
+      () => _load(requestId: id),
+    );
   }
 
   void _clearSearch() {
-    _debounce?.cancel();
     _searchController.clear();
-    _query = '';
     _load();
   }
 
-  // used for the first load, searching, "Skúsiť znova" and pull-to-refresh
-  Future<void> _load() async {
-    final id = ++_requestCounter;
-    final query = _query;
+  void _selectTag(String? tag) {
+    if (_tag == tag && _searchController.text.isEmpty) return;
+    FocusScope.of(context).unfocus();
+    _searchController.clear();
+    _tag = tag;
+    _load();
+  }
+
+  void _selectSort(RecipeSort sort) {
+    if (_sort == sort) return;
+    _sort = sort;
+    _load();
+  }
+
+  Future<void> _loadTags() async {
+    if (_tagsLoading) return;
+    setState(() => _tagsLoading = true);
+    try {
+      final tags = await widget.api.fetchTags();
+      if (!mounted) return;
+      logTags('←', '${tags.length} tagov');
+      setState(() {
+        _tags = tags;
+        _tagsLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      logTags('←', 'chyba: $e');
+      setState(() => _tagsLoading = false);
+    }
+  }
+
+  Future<void> _load({int? requestId}) async {
+    _debounce?.cancel();
+    final id = requestId ?? ++_requestCounter;
+    final selection = (
+      query: _searchController.text.trim(),
+      tag: _tag,
+      sort: _sort,
+    );
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final recipes = await widget.api.fetchRecipes(
-        query: query,
+        query: selection.query,
+        tag: selection.tag,
+        sort: selection.sort,
         requestId: id,
       );
       if (!mounted) return;
@@ -73,16 +131,22 @@ class _RecipeListPageState extends State<RecipeListPage> {
         logSearch(
           id,
           '←',
-          query,
+          selection.query,
           '${countResults(recipes.length)} ZAHODENÉ (aktuálna je #$_requestCounter)',
+          tag: selection.tag,
         );
         return;
       }
-      logSearch(id, '←', query, '${countResults(recipes.length)} ZOBRAZENÉ');
+      logSearch(
+        id,
+        '←',
+        selection.query,
+        '${countResults(recipes.length)} ZOBRAZENÉ',
+        tag: selection.tag,
+      );
       // the old list is replaced only after a successful response
       setState(() {
-        _recipes = recipes;
-        _resultsQuery = query;
+        _results = (recipes: recipes, selection: selection);
         _loading = false;
       });
     } catch (e) {
@@ -91,17 +155,25 @@ class _RecipeListPageState extends State<RecipeListPage> {
         logSearch(
           id,
           '←',
-          query,
+          selection.query,
           'chyba ZAHODENÉ (aktuálna je #$_requestCounter)',
+          tag: selection.tag,
         );
         return;
       }
-      logSearch(id, '←', query, 'chyba ZOBRAZENÉ: $e');
+      logSearch(
+        id,
+        '←',
+        selection.query,
+        'chyba ZOBRAZENÉ: $e',
+        tag: selection.tag,
+      );
+      final showRetry = _results == null || selection.tag != null;
       setState(() {
         _loading = false;
-        if (_recipes == null) _error = '$e';
+        if (showRetry) _error = '$e';
       });
-      if (_recipes != null) {
+      if (!showRetry) {
         // keep the old data, just tell the user
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Načítanie zlyhalo. $e')));
@@ -125,6 +197,20 @@ class _RecipeListPageState extends State<RecipeListPage> {
                 setState(() => widget.api.slowNetwork = value);
               },
             ),
+          ),
+          PopupMenuButton<RecipeSort>(
+            tooltip: 'Triedenie',
+            icon: const Icon(Icons.sort),
+            initialValue: _sort,
+            onSelected: _selectSort,
+            itemBuilder: (context) => [
+              for (final sort in RecipeSort.values)
+                CheckedPopupMenuItem(
+                  value: sort,
+                  checked: _sort == sort,
+                  child: Text(sort.label),
+                ),
+            ],
           ),
           const SizedBox(width: 8),
         ],
@@ -155,10 +241,26 @@ class _RecipeListPageState extends State<RecipeListPage> {
               ),
             ),
           ),
+          _buildTags(),
+          if (_results case final results?)
+            _buildSummary(results.selection, results.recipes.length),
+          if (_error case final message? when _results != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Expanded(child: Text(message)),
+                  TextButton(
+                    onPressed: _load,
+                    child: const Text('Skúsiť znova'),
+                  ),
+                ],
+              ),
+            ),
           // old results stay visible, a thin bar shows that a request runs
           SizedBox(
             height: 4,
-            child: _loading && _recipes != null
+            child: _loading && _results != null
                 ? const LinearProgressIndicator()
                 : null,
           ),
@@ -168,16 +270,90 @@ class _RecipeListPageState extends State<RecipeListPage> {
     );
   }
 
+  Widget _buildTags() {
+    final tags = _tags;
+    final Widget content;
+    if (_tagsLoading) {
+      content = const SizedBox(
+        width: 20,
+        height: 20,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    } else if (tags == null) {
+      content = Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          const Text('Tagy sa nepodarilo načítať'),
+          TextButton(onPressed: _loadTags, child: const Text('Skúsiť znova')),
+        ],
+      );
+    } else if (tags.isEmpty) {
+      content = const Text('Žiadne tagy');
+    } else {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            for (final tag in [null, ...tags])
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: Text(tag ?? 'Všetky'),
+                  selected: _tag == tag,
+                  onSelected: (_) => _selectTag(tag),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+    return Container(
+      constraints: const BoxConstraints(minHeight: 48),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      alignment: Alignment.centerLeft,
+      child: content,
+    );
+  }
+
+  Widget _buildSummary(_RecipeSelection selection, int count) {
+    final mode = switch ((selection.tag, selection.query)) {
+      (final String tag, _) => 'Tag: $tag',
+      (null, '') => 'Všetky recepty',
+      (null, final query) => 'Hľadanie: „$query“',
+    };
+    final countText = switch (count) {
+      1 => '1 recept',
+      >= 2 && <= 4 => '$count recepty',
+      _ => '$count receptov',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Text(
+          '$mode • ${selection.sort.label} • $countText',
+          style: Theme.of(context).textTheme.bodySmall,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+    );
+  }
+
   Widget _buildBody() {
-    final recipes = _recipes;
-    if (recipes != null) {
+    if (_results case final results?) {
+      final (:recipes, :selection) = results;
       return RefreshIndicator(
         onRefresh: _load,
         child: recipes.isEmpty
             ? ListView(
                 // pull-to-refresh works even with nothing in the list
                 physics: const AlwaysScrollableScrollPhysics(),
-                children: [EmptyView(query: _resultsQuery)],
+                children: [
+                  EmptyView(query: selection.query, tag: selection.tag),
+                ],
               )
             : ListView.builder(
                 physics: const AlwaysScrollableScrollPhysics(),
@@ -231,12 +407,18 @@ class RecipeTile extends StatelessWidget {
 }
 
 class EmptyView extends StatelessWidget {
-  const EmptyView({super.key, required this.query});
+  const EmptyView({super.key, required this.query, this.tag});
 
   final String query;
+  final String? tag;
 
   @override
   Widget build(BuildContext context) {
+    final message = switch (tag) {
+      final String tag => 'S tagom „$tag“ nie je žiadny recept.',
+      null when query.isNotEmpty => 'Pre „$query“ sa nenašiel žiadny recept.',
+      null => 'Nenašiel sa žiadny recept.',
+    };
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 64, 24, 24),
       child: Column(
@@ -244,9 +426,7 @@ class EmptyView extends StatelessWidget {
           const Icon(Icons.search_off, size: 64),
           const SizedBox(height: 16),
           Text(
-            query.isEmpty
-                ? 'Nenašiel sa žiadny recept.'
-                : 'Pre „$query“ sa nenašiel žiadny recept.',
+            message,
             style: Theme.of(context).textTheme.titleMedium,
             textAlign: TextAlign.center,
           ),
